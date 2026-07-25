@@ -54,7 +54,11 @@ except (ValueError, OSError):
 
 
 def load_services_from_env() -> None:
-    """Parse the SERVICES environment variable and seed the service list."""
+    """Parse the SERVICES environment variable and seed the service list.
+
+    Seeded services start disabled so a fresh build/restart never pings
+    anything until someone opts a service back in via the dashboard.
+    """
     try:
         parsed = json.loads(SERVICES_JSON)
     except json.JSONDecodeError as exc:
@@ -72,6 +76,8 @@ def load_services_from_env() -> None:
                 url=item["url"],
                 frontend_url=item.get("frontend_url"),
             )
+            svc["enabled"] = False
+            svc["status"] = "disabled"
             with state.services_lock:
                 state.services.append(svc)
             logger.info("  Preloaded: %s → %s", item["name"], item["url"])

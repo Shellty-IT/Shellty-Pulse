@@ -27,7 +27,7 @@ services:
       REQUEST_TIMEOUT: "90"
       MAX_SERVICES: "50"
       PYTHONUNBUFFERED: "1"
-      AUTO_PING_ENABLED: "true"
+      AUTO_PING_ENABLED: "false"
       BUSINESS_HOURS_ENABLED: "false"
       BUSINESS_HOURS_START: "8"
       BUSINESS_HOURS_END: "20"
