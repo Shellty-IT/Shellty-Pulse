@@ -38,3 +38,8 @@ last_check_time: str | None = None
 business_hours_enabled: bool = BUSINESS_HOURS_ENABLED_DEFAULT
 business_hours_start: int = BUSINESS_HOURS_START_DEFAULT
 business_hours_end: int = BUSINESS_HOURS_END_DEFAULT
+
+
+def find_service(service_id: str) -> dict | None:
+    """Return the live service record with the given ID, if any."""
+    return next((svc for svc in services if svc["id"] == service_id), None)

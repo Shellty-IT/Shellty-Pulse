@@ -4,25 +4,24 @@ Shellty Pulse — application entry point.
 
 from __future__ import annotations
 
-import os
+import logging
 
 from pulse import create_app
-from pulse.config import DISABLE_SCHEDULER
+from pulse.config import PORT, TESTING
+from pulse.scheduler import start_background_services
 
-_testing = os.environ.get("TESTING", "").lower() in ("1", "true")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
 
-app = create_app(testing=_testing)
+app = create_app(testing=TESTING)
 
-if not _testing and not DISABLE_SCHEDULER:
-    from pulse.scheduler import start_background_services
-
+if not TESTING:
     start_background_services()
 
 if __name__ == "__main__":
-    import logging
-
-    from pulse.config import PORT
-
     logging.getLogger("shellty-pulse").info(
         "Development mode — Dashboard: http://0.0.0.0:%d", PORT
     )

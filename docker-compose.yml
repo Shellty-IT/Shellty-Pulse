@@ -33,6 +33,7 @@ services:
       BUSINESS_HOURS_END: "20"
       BUSINESS_HOURS_TIMEZONE: "Europe/Warsaw"
       DATA_DIR: "/data"
+      ADMIN_TOKEN: "${ADMIN_TOKEN:-}"
       SERVICES: >-
         [
           {"name": "KSeF Master",    "url": "https://ksef-master-backend.onrender.com/health",          "frontend_url": "https://ksef-master.shellty.pl"},

@@ -12,7 +12,8 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 RUN groupadd -r pulse && \
-    useradd -r -g pulse -d /app -s /sbin/nologin pulse
+    useradd -r -g pulse -d /app -s /sbin/nologin pulse && \
+    install -d -o pulse -g pulse /data
 
 WORKDIR /app
 

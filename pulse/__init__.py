@@ -15,51 +15,32 @@ _start_time = time.time()
 
 def create_app(testing: bool = False) -> Flask:
     """Application factory."""
-    app = Flask(
-        __name__,
-        static_folder="static",
-        static_url_path="/static",
-        template_folder="templates",
-    )
-
+    from pulse import state
     from pulse.config import VERSION
+    from pulse.routes.api import api_bp
+    from pulse.routes.dashboard import dashboard_bp
+    from pulse.scheduler import is_scheduler_running
 
-    app.config["VERSION"] = VERSION
+    app = Flask(__name__)
     app.config["TESTING"] = testing
 
-    @app.route("/health")
+    @app.get("/health")
     def health_check():
-        """Health check for Docker/Render and CI tests."""
-        from pulse import state
-        from pulse.scheduler import scheduler
-
+        """Health check for Docker and CI tests."""
         with state.services_lock:
             total = len(state.services)
 
-        # Check if scheduler is running
-        scheduler_running = False
-        if scheduler is not None:
-            scheduler_running = scheduler.running
-
-        uptime = int(time.time() - _start_time)
-
-        return (
-            jsonify(
-                {
-                    "status": "ok",
-                    "service": "shellty-pulse",
-                    "version": VERSION,
-                    "uptime_seconds": uptime,
-                    "monitored_services": total,  # ← DODANE
-                    "scheduler_running": scheduler_running,  # ← DODANE
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                }
-            ),
-            200,
+        return jsonify(
+            {
+                "status": "ok",
+                "service": "shellty-pulse",
+                "version": VERSION,
+                "uptime_seconds": int(time.time() - _start_time),
+                "monitored_services": total,
+                "scheduler_running": is_scheduler_running(),
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
         )
-
-    from pulse.routes.api import api_bp
-    from pulse.routes.dashboard import dashboard_bp
 
     app.register_blueprint(api_bp)
     app.register_blueprint(dashboard_bp)

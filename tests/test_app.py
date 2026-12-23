@@ -7,42 +7,16 @@ Run: pytest tests/ --tb=short -v
 
 from __future__ import annotations
 
-import json
-import os
-
 import pytest
 
-os.environ["TESTING"] = "1"
-os.environ["DISABLE_SCHEDULER"] = "true"
-
-from pulse import create_app, state
-from pulse.config import AVAILABLE_INTERVALS
-
-
-@pytest.fixture(autouse=True)
-def reset_state():
-    """Reset in-memory state before each test."""
-    with state.services_lock:
-        state.services.clear()
-        state.auto_ping_enabled = False
-        state.ping_interval = 900
-        state.last_check_time = None
-        state.business_hours_enabled = False
-        state.business_hours_start = 9
-        state.business_hours_end = 15
-    yield
-
-
-@pytest.fixture
-def app():
-    application = create_app(testing=True)
-    application.config["TESTING"] = True
-    return application
-
-
-@pytest.fixture
-def client(app):
-    return app.test_client()
+from pulse import checker, state
+from pulse.config import (
+    AVAILABLE_INTERVALS,
+    MAX_NAME_LENGTH,
+    MAX_SERVICES,
+    MAX_URL_LENGTH,
+)
+from pulse.models import create_service
 
 
 # ── Health endpoint ──────────────────────────────────────────────────────────
@@ -89,6 +63,11 @@ class TestDashboard:
         assert 'property="og:image" content="https://pulse.shellty.pl/static/shellty-pulse-og.jpg"' in page
         assert 'property="og:image:type" content="image/jpeg"' in page
         assert 'name="twitter:card" content="summary_large_image"' in page
+
+    def test_dashboard_offers_every_configured_interval(self, client):
+        page = client.get("/").get_data(as_text=True)
+        for interval in AVAILABLE_INTERVALS:
+            assert f'data-interval="{interval}"' in page
 
 
 # ── GET /api/services ────────────────────────────────────────────────────────
@@ -205,6 +184,64 @@ class TestAddService:
         )
         assert r.status_code == 400
 
+    @pytest.mark.parametrize(
+        "changes",
+        [
+            {"url": "http://10.0.0.1/"},
+            {"url": "http://[::1]/"},
+            {"url": "http://[::ffff:127.0.0.1]/"},
+            {"url": "http://2130706433/"},
+            {"url": "http://127.1/"},
+            {"url": "http://0x7f.1/"},
+            {"url": "http://100.64.0.1/"},
+            {"url": "http://localhost./"},
+            {"url": "http://"},
+            {"url": "https://example.com/" + "x" * MAX_URL_LENGTH},
+            {"name": "x" * (MAX_NAME_LENGTH + 1)},
+            {"frontend_url": "javascript:alert(1)"},
+            {"frontend_url": "https://example.com/" + "x" * MAX_URL_LENGTH},
+        ],
+    )
+    def test_reject_unsafe_or_too_long_fields(self, client, changes):
+        payload = {"name": "Test", "url": "https://example.com"} | changes
+        r = client.post("/api/services", json=payload)
+        assert r.status_code == 400
+        assert state.services == []
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            ["not", "an", "object"],
+            {"name": None, "url": "https://example.com"},
+            {"name": 5, "url": "https://example.com"},
+            {"name": "Test", "url": ["https://example.com"]},
+            {"name": "Test", "url": "https://example.com", "frontend_url": 5},
+        ],
+    )
+    def test_reject_malformed_payload(self, client, payload):
+        r = client.post("/api/services", json=payload)
+        assert r.status_code == 400
+        assert r.get_json()["error"]
+        assert state.services == []
+
+    def test_null_frontend_url_means_not_provided(self, client):
+        r = client.post(
+            "/api/services",
+            json={"name": "Test", "url": "https://example.com", "frontend_url": None},
+        )
+        assert r.status_code == 201
+        assert r.get_json()["frontend_url"] is None
+
+    def test_reject_above_service_limit(self, client):
+        state.services.extend(
+            create_service("Test", "https://example.com") for _ in range(MAX_SERVICES)
+        )
+        r = client.post(
+            "/api/services", json={"name": "Extra", "url": "https://example.com"}
+        )
+        assert r.status_code == 400
+        assert len(state.services) == MAX_SERVICES
+
 
 # ── DELETE /api/services/<id> ────────────────────────────────────────────────
 
@@ -273,6 +310,11 @@ class TestPingInterval:
 
     def test_reject_missing_body(self, client):
         r = client.post("/api/ping-interval", content_type="application/json")
+        assert r.status_code == 400
+
+    @pytest.mark.parametrize("payload", [[600], {"interval": [600]}])
+    def test_reject_malformed_payload(self, client, payload):
+        r = client.post("/api/ping-interval", json=payload)
         assert r.status_code == 400
 
     def test_all_valid_intervals(self, client):
@@ -392,11 +434,30 @@ class TestCheckAll:
         data = r.get_json()
         assert "message" in data
 
+    def test_check_all_rejected_while_running(self, client):
+        with checker._check_lock:
+            r = client.post("/api/check-all")
+            meta = client.get("/api/services").get_json()["meta"]
+        assert r.status_code == 409
+        assert meta["check_running"] is True
+        assert meta["overall_status"] == "checking"
+
 
 # ── POST /api/services/<id>/check (mocked) ──────────────────────────────────
 
 
 class TestSingleServiceCheck:
+    def test_check_returns_updated_service(self, client, monkeypatch):
+        monkeypatch.setattr(checker, "_probe", lambda name, url: ("degraded", 1500))
+        svc = create_service("Test", "https://example.com")
+        state.services.append(svc)
+        r = client.post(f"/api/services/{svc['id']}/check")
+        assert r.status_code == 200
+        data = r.get_json()
+        assert data["status"] == "degraded"
+        assert data["response_time_ms"] == 1500
+        assert data["uptime_percent"] == 100.0
+
     def test_check_nonexistent_service(self, client):
         r = client.post("/api/services/nonexistent/check")
         assert r.status_code == 404
