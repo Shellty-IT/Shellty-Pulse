@@ -8,6 +8,11 @@ from __future__ import annotations
 
 import os
 
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").lower() in ("1", "true")
+
+
 # ── Application metadata ────────────────────────────────────────────────────
 VERSION = "1.0.0"
 
@@ -18,15 +23,12 @@ MAX_SERVICES = int(os.environ.get("MAX_SERVICES", 50))
 PING_INTERVAL_DEFAULT = int(os.environ.get("PING_INTERVAL", 720))
 SERVICES_JSON = os.environ.get("SERVICES", "[]")
 DATA_DIR: str = os.environ.get("DATA_DIR", "/data")
+TESTING = _env_flag("TESTING")
+ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "").strip()
 
 # ── Scheduler control ───────────────────────────────────────────────────────
-DISABLE_SCHEDULER = os.environ.get("DISABLE_SCHEDULER", "").lower() in ("1", "true")
-AUTO_PING_ENABLED_DEFAULT: bool = os.environ.get(
-    "AUTO_PING_ENABLED", "false"
-).lower() in (
-    "1",
-    "true",
-)
+DISABLE_SCHEDULER = _env_flag("DISABLE_SCHEDULER")
+AUTO_PING_ENABLED_DEFAULT = _env_flag("AUTO_PING_ENABLED")
 
 # ── Input length limits ──────────────────────────────────────────────────────
 MAX_NAME_LENGTH = 100
@@ -55,9 +57,7 @@ BLOCKED_HOSTS: frozenset[str] = frozenset(
 )
 
 # ── Business Hours defaults ──────────────────────────────────────────────────
-BUSINESS_HOURS_ENABLED_DEFAULT: bool = os.environ.get(
-    "BUSINESS_HOURS_ENABLED", "false"
-).lower() in ("1", "true")
+BUSINESS_HOURS_ENABLED_DEFAULT = _env_flag("BUSINESS_HOURS_ENABLED")
 BUSINESS_HOURS_START_DEFAULT: int = int(os.environ.get("BUSINESS_HOURS_START", 8))
 BUSINESS_HOURS_END_DEFAULT: int = int(os.environ.get("BUSINESS_HOURS_END", 20))
 BUSINESS_HOURS_TIMEZONE: str = os.environ.get(

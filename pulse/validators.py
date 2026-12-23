@@ -7,19 +7,29 @@ All functions are pure (no side effects).
 from __future__ import annotations
 
 import ipaddress
+import socket
 from urllib.parse import urlparse
 
-from pulse.config import BLOCKED_HOSTS
+from pulse.config import BLOCKED_HOSTS, MAX_NAME_LENGTH, MAX_URL_LENGTH
+
+
+def is_public_ip(address: str) -> bool:
+    """Check whether the IP address is reachable only over the public internet."""
+    ip = ipaddress.ip_address(address)
+    return ip.is_global and not ip.is_multicast
 
 
 def is_safe_url(url: str) -> bool:
     """
     Guard against SSRF — block internal, loopback, and metadata URLs.
 
+    Domain names are not resolved here; ``http_client`` checks the resolved
+    addresses before every request.
+
     Rejects:
     - Missing or empty hostname
     - Hostnames listed in ``config.BLOCKED_HOSTS``
-    - IPs in private / loopback / link-local ranges
+    - Non-public IPs, including shorthand notations such as ``127.1``
 
     Args:
         url: URL string to validate.
@@ -34,17 +44,16 @@ def is_safe_url(url: str) -> bool:
         if not hostname:
             return False
 
-        if hostname in BLOCKED_HOSTS:
+        if hostname.rstrip(".") in BLOCKED_HOSTS:
             return False
 
-        try:
-            ip = ipaddress.ip_address(hostname)
-            if ip.is_private or ip.is_loopback or ip.is_link_local:
-                return False
-        except ValueError:
-            pass  # Hostname is a domain name — not an IP, that's fine
+        if ":" in hostname:
+            return is_public_ip(hostname)
 
-        return True
+        try:
+            return is_public_ip(socket.inet_ntoa(socket.inet_aton(hostname)))
+        except OSError:
+            return True  # Hostname is a domain name — not an IP, that's fine
 
     except Exception:
         return False
@@ -54,8 +63,6 @@ def validate_service_payload(
     name: str,
     url: str,
     frontend_url: str | None,
-    max_name: int,
-    max_url: int,
 ) -> str | None:
     """
     Validate fields for adding a new service.
@@ -64,8 +71,6 @@ def validate_service_payload(
         name:         Service display name.
         url:          Health-check URL.
         frontend_url: Optional frontend URL (``None`` = not provided).
-        max_name:     Maximum allowed length for ``name``.
-        max_url:      Maximum allowed length for ``url`` / ``frontend_url``.
 
     Returns:
         An error message string if validation fails, ``None`` if all OK.
@@ -73,11 +78,11 @@ def validate_service_payload(
     if not name or not url:
         return "Both 'name' and 'url' are required."
 
-    if len(name) > max_name:
-        return f"Name must be at most {max_name} characters."
+    if len(name) > MAX_NAME_LENGTH:
+        return f"Name must be at most {MAX_NAME_LENGTH} characters."
 
-    if len(url) > max_url:
-        return f"URL must be at most {max_url} characters."
+    if len(url) > MAX_URL_LENGTH:
+        return f"URL must be at most {MAX_URL_LENGTH} characters."
 
     if not url.startswith(("http://", "https://")):
         return "URL must start with http:// or https://"
@@ -88,7 +93,7 @@ def validate_service_payload(
     if frontend_url:
         if not frontend_url.startswith(("http://", "https://")):
             return "Frontend URL must start with http:// or https://"
-        if len(frontend_url) > max_url:
-            return f"Frontend URL must be at most {max_url} characters."
+        if len(frontend_url) > MAX_URL_LENGTH:
+            return f"Frontend URL must be at most {MAX_URL_LENGTH} characters."
 
     return None

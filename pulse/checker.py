@@ -16,160 +16,99 @@ from datetime import datetime, timezone
 import pytz
 import requests
 
-from pulse import state
-from pulse.config import BUSINESS_HOURS_TIMEZONE, REQUEST_TIMEOUT
+from pulse import http_client, state
+from pulse.config import BUSINESS_HOURS_TIMEZONE
 from pulse.models import determine_status
 
 logger = logging.getLogger("shellty-pulse")
 
 _RETRY_MAX: int = 3
 _RETRY_WAIT: int = 10
+_RETRY_STATUS_CODES = (429, 502, 503)
 
 _check_lock = threading.Lock()
-_check_running = False
-
-_HEADERS = {
-    "User-Agent": "ShelltyPulse/1.0",
-    "Accept": "application/json, text/html, */*",
-    "Cache-Control": "no-cache",
-    "Connection": "keep-alive",
-}
 
 
 def is_check_running() -> bool:
-    return _check_running
+    return _check_lock.locked()
 
 
-def set_check_running(value: bool) -> None:
-    global _check_running
-    _check_running = value
-
-
-def _check_single(service: dict) -> None:
-    """Full health check for one service with retries."""
-    with state.services_lock:
-        url = service["url"]
-        name = service["name"]
-        service_id = service["id"]
-
-    success = False
-    status = "down"
-    response_time_ms = None
-
-    for attempt in range(_RETRY_MAX):
+def _probe(name: str, url: str) -> tuple[str, int | None]:
+    """Request the URL with retries and return (status, response_time_ms)."""
+    for attempt in range(1, _RETRY_MAX + 1):
+        response_time_ms = None
+        start = time.time()
         try:
-            start = time.time()
-            response = requests.get(
-                url,
-                timeout=REQUEST_TIMEOUT,
-                headers=_HEADERS,
-                allow_redirects=True,
-            )
+            response = http_client.get(url)
+        except requests.exceptions.Timeout:
+            failure = "timeout"
+        except requests.exceptions.RequestException as exc:
+            failure = f"error ({str(exc)[:80]})"
+        else:
             elapsed = time.time() - start
-
-            if response.status_code in (429, 502, 503):
-                if attempt < _RETRY_MAX - 1:
-                    logger.warning(
-                        "  %s → HTTP %d, retry %d/%d in %ds...",
-                        name,
-                        response.status_code,
-                        attempt + 1,
-                        _RETRY_MAX,
-                        _RETRY_WAIT,
-                    )
-                    time.sleep(_RETRY_WAIT)
-                    continue
-                status = "down"
-                response_time_ms = round(elapsed * 1000)
-                break
-
-            success = response.status_code == 200
-            status = determine_status(elapsed, success)
             response_time_ms = round(elapsed * 1000)
-            if success:
-                logger.info(
+            if response.status_code not in _RETRY_STATUS_CODES:
+                success = response.status_code == 200
+                status = determine_status(elapsed, success)
+                logger.log(
+                    logging.INFO if success else logging.WARNING,
                     "  %s → %s (HTTP %d, %dms)",
                     name,
                     status,
                     response.status_code,
                     response_time_ms,
                 )
-            else:
-                logger.warning(
-                    "  %s → down (HTTP %d, %dms)",
-                    name,
-                    response.status_code,
-                    response_time_ms,
-                )
-            break
+                return status, response_time_ms
+            failure = f"HTTP {response.status_code}"
 
-        except requests.exceptions.Timeout:
-            if attempt < _RETRY_MAX - 1:
-                logger.warning(
-                    "  %s → timeout, retry %d/%d...",
-                    name,
-                    attempt + 1,
-                    _RETRY_MAX,
-                )
-                time.sleep(_RETRY_WAIT)
-            else:
-                logger.error("  %s → timeout after %d retries", name, _RETRY_MAX)
-                status = "down"
+        if attempt < _RETRY_MAX:
+            logger.warning(
+                "  %s → %s, retry %d/%d in %ds...",
+                name,
+                failure,
+                attempt,
+                _RETRY_MAX,
+                _RETRY_WAIT,
+            )
+            time.sleep(_RETRY_WAIT)
 
-        except requests.exceptions.RequestException as exc:
-            if attempt < _RETRY_MAX - 1:
-                logger.warning(
-                    "  %s → error (%s), retry %d/%d...",
-                    name,
-                    str(exc)[:80],
-                    attempt + 1,
-                    _RETRY_MAX,
-                )
-                time.sleep(_RETRY_WAIT)
-            else:
-                logger.error("  %s → error after retries: %s", name, exc)
-                status = "down"
+    logger.error("  %s → down after %d attempts: %s", name, _RETRY_MAX, failure)
+    return "down", response_time_ms
 
+
+def _record_result(service_id: str, status: str, response_time_ms: int | None) -> None:
     with state.services_lock:
-        for svc in state.services:
-            if svc["id"] == service_id:
-                svc["status"] = status
-                svc["response_time_ms"] = response_time_ms
-                svc["last_check"] = datetime.now(timezone.utc).isoformat()
-                svc["total_checks"] += 1
-                if success:
-                    svc["successful_checks"] += 1
-                if svc["total_checks"] > 0:
-                    svc["uptime_percent"] = round(
-                        (svc["successful_checks"] / svc["total_checks"]) * 100,
-                        2,
-                    )
-                break
+        svc = state.find_service(service_id)
+        if svc is None or not svc["enabled"]:
+            return
+        svc["status"] = status
+        svc["response_time_ms"] = response_time_ms
+        svc["last_check"] = datetime.now(timezone.utc).isoformat()
+        svc["total_checks"] += 1
+        if status != "down":
+            svc["successful_checks"] += 1
+        svc["uptime_percent"] = round(
+            svc["successful_checks"] / svc["total_checks"] * 100, 2
+        )
 
 
-def check_single_service(service: dict) -> None:
-    """Manual single-service check from the dashboard."""
-    if not service.get("enabled", True):
-        logger.info("  Skipping %s — service disabled.", service.get("name", "?"))
-        return
-    _check_single(service)
+def check_service(service: dict) -> None:
+    """Full health check for one service with retries."""
+    status, response_time_ms = _probe(service["name"], service["url"])
+    _record_result(service["id"], status, response_time_ms)
 
 
 def check_all_services() -> None:
     """Check all enabled services in parallel."""
-    global _check_running
-
     if not _check_lock.acquire(blocking=False):
         logger.warning("check_all_services() already running — skipping.")
         return
 
     try:
-        _check_running = True
-
         with state.services_lock:
             snapshot = [svc.copy() for svc in state.services]
 
-        active = [svc for svc in snapshot if svc.get("enabled", True)]
+        active = [svc for svc in snapshot if svc["enabled"]]
         skipped = len(snapshot) - len(active)
 
         if not active:
@@ -183,7 +122,7 @@ def check_all_services() -> None:
         )
 
         with ThreadPoolExecutor(max_workers=len(active)) as ex:
-            futures = {ex.submit(_check_single, svc): svc["name"] for svc in active}
+            futures = {ex.submit(check_service, svc): svc["name"] for svc in active}
             for f in as_completed(futures):
                 try:
                     f.result()
@@ -196,7 +135,6 @@ def check_all_services() -> None:
         logger.info("All checks complete.")
 
     finally:
-        _check_running = False
         _check_lock.release()
 
 
@@ -210,6 +148,13 @@ def scheduled_check() -> None:
         return
 
     check_all_services()
+
+
+def is_within_business_hours(hour: int, start: int, end: int) -> bool:
+    """Check whether the hour falls in the window, which may span midnight."""
+    if start < end:
+        return start <= hour < end
+    return hour >= start or hour < end
 
 
 def business_hours_check() -> None:
@@ -227,38 +172,20 @@ def business_hours_check() -> None:
         return
 
     try:
-        tz = pytz.timezone(BUSINESS_HOURS_TIMEZONE)
-        now = datetime.now(tz)
-        cur = now.hour * 60 + now.minute
-        ws = bh_start * 60
-        we = bh_end * 60
-
-        if bh_start < bh_end:
-            in_window = ws <= cur < we
-        else:
-            in_window = cur >= ws or cur < we
-
-        if not in_window:
-            logger.debug(
-                "BH keepalive: outside window (%02d:00-%02d:00 %s, now %02d:%02d) — skipping.",
-                bh_start,
-                bh_end,
-                BUSINESS_HOURS_TIMEZONE,
-                now.hour,
-                now.minute,
-            )
-            return
-
-        logger.debug(
-            "BH keepalive: within window (%02d:00-%02d:00 %s, now %02d:%02d) — pinging.",
-            bh_start,
-            bh_end,
-            BUSINESS_HOURS_TIMEZONE,
-            now.hour,
-            now.minute,
-        )
-    except Exception as exc:
+        now = datetime.now(pytz.timezone(BUSINESS_HOURS_TIMEZONE))
+    except pytz.UnknownTimeZoneError as exc:
         logger.warning("BH timezone check failed (%s) — skipping BH keepalive.", exc)
         return
 
-    check_all_services()
+    in_window = is_within_business_hours(now.hour, bh_start, bh_end)
+    logger.debug(
+        "BH keepalive: %s window (%02d:00-%02d:00 %s, now %02d:%02d).",
+        "within" if in_window else "outside",
+        bh_start,
+        bh_end,
+        BUSINESS_HOURS_TIMEZONE,
+        now.hour,
+        now.minute,
+    )
+    if in_window:
+        check_all_services()

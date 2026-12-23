@@ -19,8 +19,7 @@ var _BANNER = {
     degraded:    { cls: 'deg',      text: 'Performance Degraded'      },
     slow:        { cls: 'slow',     text: 'Slow Response Detected'    },
     down:        { cls: '',         text: 'Service Outage Detected'   },
-    unknown:     { cls: 'unknown',  text: 'Status Unknown'            },
-    disabled:    { cls: 'unknown',  text: 'All Services Disabled'     }
+    unknown:     { cls: 'unknown',  text: 'Status Unknown'            }
 };
 
 /* ── Map service status → card CSS class ── */
@@ -29,8 +28,7 @@ var _SVC_CLS = {
     degraded:    'deg',
     slow:        'slow',
     down:        '',
-    unknown:     'unk',
-    checking:    ''
+    unknown:     'unk'
 };
 
 /* ── Helpers ── */
@@ -43,7 +41,7 @@ function timeAgo(iso) {
     if (d < 3600) return Math.round(d / 60) + ' min ago';
     return Math.round(d / 3600) + 'h ago';
 }
-function escapeHtml(t) { var d = document.createElement('div'); d.textContent = t; return d.innerHTML; }
+function escapeHtml(t) { var d = document.createElement('div'); d.textContent = t; return d.innerHTML.replace(/"/g, '&quot;'); }
 function intervalLabel(s) {
     if (s >= 172800) return '48h';
     if (s >= 86400)  return '24h';
@@ -69,6 +67,54 @@ function _applyRunningState(running) {
     }
 }
 
+function _askToken(rejected) {
+    var dialog = document.getElementById('token-dialog');
+    var input  = document.getElementById('admin-token');
+    document.getElementById('token-message').textContent = rejected
+        ? 'Token rejected. Try again.'
+        : 'Changes require the administrator token.';
+    dialog.returnValue = '';
+    dialog.showModal();
+    return new Promise(function (resolve) {
+        dialog.addEventListener('close', function () {
+            var token = dialog.returnValue === 'ok' ? input.value : null;
+            input.value = '';
+            resolve(token);
+        }, { once: true });
+    });
+}
+
+async function _authorizedFetch(method, url, payload) {
+    var token = sessionStorage.getItem('adminToken');
+    while (true) {
+        var headers = {};
+        if (token)   headers['Authorization'] = 'Bearer ' + token;
+        if (payload) headers['Content-Type']  = 'application/json';
+
+        var res = await fetch(url, {
+            method: method,
+            headers: headers,
+            body: payload ? JSON.stringify(payload) : undefined
+        });
+        if (res.status !== 401) {
+            if (token) sessionStorage.setItem('adminToken', token);
+            return res;
+        }
+        token = await _askToken(token !== null);
+        if (token === null) return null;
+    }
+}
+
+async function _request(method, url, payload) {
+    var res = await _authorizedFetch(method, url, payload);
+    if (res === null) return false;
+    if (!res.ok) {
+        var e = await res.json().catch(function () { return {}; });
+        alert(e.error || ('Failed (HTTP ' + res.status + ').'));
+    }
+    return res.ok;
+}
+
 /* ── Fetch & render ── */
 async function fetchServices() {
     try {
@@ -81,53 +127,40 @@ async function fetchServices() {
 }
 
 async function checkAll() {
-    var btn = document.getElementById('check-all-btn');
-    if (btn.disabled) return;
+    if (document.getElementById('check-all-btn').disabled) return;
+    _applyRunningState(true);
     try {
-        btn.disabled  = true;
-        btn.innerHTML = _ICO_REFRESH + ' Checking…';
-
-        var res = await fetch('/api/check-all', { method: 'POST' });
-        if (res.ok) {
-            _setPolling(POLL_ACTIVE);
-        } else if (res.status === 409) {
-            /* already running — fetchServices will pick it up */
-        } else {
+        var res = await _authorizedFetch('POST', '/api/check-all');
+        if (res === null) { _applyRunningState(false); return; }
+        /* 409: already running — fetchServices will pick it up */
+        if (!res.ok && res.status !== 409) {
             var data = await res.json();
             alert('Failed: ' + (data.error || 'Unknown error'));
-            btn.disabled  = false;
-            btn.innerHTML = _ICO_REFRESH + ' Check All Now';
+            _applyRunningState(false);
         }
     } catch (err) {
         console.error(err);
         alert('Error: ' + err.message);
-        btn.disabled  = false;
-        btn.innerHTML = _ICO_REFRESH + ' Check All Now';
+        _applyRunningState(false);
     }
 }
 
 async function checkService(id) {
     var btn = document.getElementById('check-btn-' + id);
     if (btn) btn.classList.add('spinning');
-    try { await fetch('/api/services/' + id + '/check', { method: 'POST' }); await fetchServices(); }
+    try { await _request('POST', '/api/services/' + id + '/check'); await fetchServices(); }
     catch (err) { console.error(err); }
     if (btn) btn.classList.remove('spinning');
 }
 
 async function toggleAutoPing() {
-    try { await fetch('/api/toggle-auto-ping', { method: 'POST' }); await fetchServices(); }
+    try { await _request('POST', '/api/toggle-auto-ping'); await fetchServices(); }
     catch (err) { console.error(err); }
 }
 
 async function setPingInterval(seconds) {
     try {
-        var res = await fetch('/api/ping-interval', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ interval: seconds })
-        });
-        if (res.ok) await fetchServices();
-        else { var e = await res.json(); alert(e.error || 'Failed.'); }
+        if (await _request('POST', '/api/ping-interval', { interval: seconds })) await fetchServices();
     } catch (err) { console.error(err); }
 }
 
@@ -139,23 +172,18 @@ async function addService() {
     var payload = { name: name, url: url };
     if (frontend) payload.frontend_url = frontend;
     try {
-        var res = await fetch('/api/services', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        });
-        if (res.ok) {
+        if (await _request('POST', '/api/services', payload)) {
             document.getElementById('new-name').value         = '';
             document.getElementById('new-url').value          = '';
             document.getElementById('new-frontend-url').value = '';
             await fetchServices();
-        } else { var e = await res.json(); alert(e.error || 'Failed.'); }
+        }
     } catch (err) { console.error(err); }
 }
 
 async function deleteService(id) {
     if (!confirm('Delete this service?')) return;
-    try { await fetch('/api/services/' + id, { method: 'DELETE' }); await fetchServices(); }
+    try { await _request('DELETE', '/api/services/' + id); await fetchServices(); }
     catch (err) { console.error(err); }
 }
 
@@ -163,11 +191,7 @@ async function toggleServiceEnabled(id) {
     var btn = document.getElementById('toggle-btn-' + id);
     if (btn) { btn.disabled = true; btn.classList.add('busy'); }
     try {
-        var res = await fetch('/api/services/' + id + '/toggle-enabled', { method: 'POST' });
-        if (!res.ok) {
-            var e = await res.json().catch(function () { return {}; });
-            alert(e.error || ('Failed (HTTP ' + res.status + ').'));
-        }
+        await _request('POST', '/api/services/' + id + '/toggle-enabled');
         await fetchServices();
     } catch (err) {
         console.error(err);
@@ -199,152 +223,147 @@ async function toggleBusinessHours() {
     if (start === end) { alert('"From" and "To" must be different hours.'); return; }
 
     try {
-        var res = await fetch('/api/business-hours', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ enabled: enable, start: start, end: end })
-        });
-        if (res.ok) {
+        if (await _request('POST', '/api/business-hours', { enabled: enable, start: start, end: end })) {
             _bhUserEditing = false;
             if (_bhEditTimer) { clearTimeout(_bhEditTimer); _bhEditTimer = null; }
             await fetchServices();
-        } else { var e = await res.json(); alert(e.error || 'Failed.'); }
+        }
     } catch (err) { console.error(err); }
 }
 
 /* ── Main render ── */
 function renderDashboard(data) {
-    var services = data.services;
-    var meta     = data.meta;
-    var running  = meta.check_running;
+    var meta = data.meta;
+    _renderBanner(meta);
+    _applyRunningState(meta.check_running);
+    _renderAutoPing(meta);
+    _renderCheckInfo(meta);
+    _renderServices(data.services);
+    _renderBusinessHours(meta);
+}
 
-    /* ── Overall status banner ── */
-    var oel         = document.getElementById('overall-status');
-    var displaySt   = running ? 'checking' : meta.overall_status;
-    var bdata       = _BANNER[displaySt] || _BANNER.unknown;
-    oel.className   = 'banner' + (bdata.cls ? ' ' + bdata.cls : '');
-    oel.innerHTML   = '<span class="dot"></span><span>' + bdata.text + '</span>';
+function _renderBanner(meta) {
+    var oel       = document.getElementById('overall-status');
+    var bdata     = _BANNER[meta.overall_status] || _BANNER.unknown;
+    oel.className = 'banner' + (bdata.cls ? ' ' + bdata.cls : '');
+    oel.innerHTML = '<span class="dot"></span><span>' + bdata.text + '</span>';
+}
 
-    /* ── Button + polling ── */
-    _applyRunningState(running);
-
-    /* ── Auto-ping button ── */
+function _renderAutoPing(meta) {
     var apb = document.getElementById('auto-ping-btn');
-    if (meta.auto_ping_enabled) {
-        apb.className = 'btn-ghost on';
-        apb.innerHTML = _ICO_CLOCK + ' Auto-Ping: ON';
-    } else {
-        apb.className = 'btn-ghost';
-        apb.innerHTML = _ICO_CLOCK + ' Auto-Ping: OFF';
-    }
+    apb.className = 'btn-ghost' + (meta.auto_ping_enabled ? ' on' : '');
+    apb.innerHTML = _ICO_CLOCK + ' Auto-Ping: ' + (meta.auto_ping_enabled ? 'ON' : 'OFF');
 
-    /* ── Interval pills ── */
     document.querySelectorAll('.pill[data-interval]').forEach(function (b) {
         var val = parseInt(b.getAttribute('data-interval'));
         b.classList.toggle('active', val === meta.ping_interval);
         b.disabled = !meta.auto_ping_enabled;
     });
+}
 
-    /* ── Check info line ── */
+function _renderCheckInfo(meta) {
     var ci = document.getElementById('check-info');
-    if (running) {
+    if (meta.check_running) {
         ci.textContent = 'Check in progress…';
-    } else if (meta.last_check) {
-        var ago      = timeAgo(meta.last_check);
-        var intLabel = intervalLabel(meta.ping_interval);
-        if (meta.auto_ping_enabled) {
-            var elapsed   = (Date.now() - new Date(meta.last_check).getTime()) / 1000;
-            var remainSec = Math.max(0, meta.ping_interval - elapsed);
-            var rt = remainSec >= 86400 ? Math.round(remainSec / 86400) + 'd'
-                   : remainSec >= 3600  ? Math.round(remainSec / 3600)  + 'h'
-                   : Math.round(remainSec / 60) + ' min';
-            ci.textContent = 'Last check: ' + ago + ' · Next in: ~' + rt + ' · Interval: ' + intLabel;
-        } else {
-            ci.textContent = 'Last check: ' + ago + ' · Auto-ping disabled';
-        }
-    } else {
+        return;
+    }
+    if (!meta.last_check) {
         ci.textContent = 'No checks yet · Interval: ' + intervalLabel(meta.ping_interval);
+        return;
     }
 
-    /* ── Service cards ── */
-    var grid = document.getElementById('services-grid');
-    if (services.length === 0) {
-        grid.innerHTML = '<div class="loading">No services configured. Add one below.</div>';
-    } else {
-        grid.innerHTML = services.map(function (svc) {
-            var isEnabled = svc.enabled !== false;
-            var isSelf    = svc.url.indexOf(window.location.origin) === 0;
-
-            var statusCls = isEnabled ? (_SVC_CLS[svc.status] != null ? _SVC_CLS[svc.status] : '') : 'dis';
-            var cardCls   = 'svc' + (statusCls ? ' ' + statusCls : '');
-
-            var upPct    = svc.uptime_percent !== null ? svc.uptime_percent.toFixed(1) : '—';
-            var upWidth  = svc.uptime_percent !== null ? svc.uptime_percent.toFixed(1) : 0;
-            var msText   = rtText(svc.response_time_ms);
-
-            var nameHtml = svc.frontend_url
-                ? '<a href="' + escapeHtml(svc.frontend_url) + '" target="_blank" rel="noopener noreferrer">'
-                  + escapeHtml(svc.name) + '</a>'
-                : escapeHtml(svc.name);
-
-            var toggleHtml = isSelf ? '' :
-                '<button id="toggle-btn-' + svc.id + '"'
-                + ' class="switch' + (isEnabled ? '' : ' off') + '"'
-                + ' type="button"'
-                + ' onclick="toggleServiceEnabled(\'' + svc.id + '\')"'
-                + ' title="' + (isEnabled ? 'Active — click to disable' : 'Disabled — click to enable') + '">'
-                + '</button>';
-
-            var checkHtml = isEnabled
-                ? '<button id="check-btn-' + svc.id + '" class="icon-btn" type="button"'
-                  + ' onclick="checkService(\'' + svc.id + '\')" title="Check now">'
-                  + _ICO_SPIN + '</button>'
-                : '<button class="icon-btn" type="button" disabled title="Enable service before checking">'
-                  + _ICO_SPIN + '</button>';
-
-            return '<article class="' + cardCls + '">'
-                + '<div class="svc-left">'
-                +   '<span class="svc-dot"></span>'
-                +   '<div class="svc-info">'
-                +     '<span class="svc-name">' + nameHtml + '</span>'
-                +     '<a class="svc-url" href="' + escapeHtml(svc.url) + '" target="_blank" rel="noopener noreferrer">'
-                +       escapeHtml(svc.url)
-                +     '</a>'
-                +   '</div>'
-                + '</div>'
-                + '<div class="svc-right">'
-                +   '<div class="svc-metrics">'
-                +     '<div class="svc-ms">' + msText + '</div>'
-                +     '<div class="svc-uptime">Uptime ' + upPct + '%</div>'
-                +     '<div class="svc-bar"><i style="width:' + upWidth + '%"></i></div>'
-                +   '</div>'
-                +   toggleHtml
-                +   checkHtml
-                +   '<button class="icon-btn danger" type="button"'
-                +   ' onclick="deleteService(\'' + svc.id + '\')" title="Remove">'
-                +   _ICO_REMOVE + '</button>'
-                + '</div>'
-                + '</article>';
-        }).join('');
+    var ago = timeAgo(meta.last_check);
+    if (!meta.auto_ping_enabled) {
+        ci.textContent = 'Last check: ' + ago + ' · Auto-ping disabled';
+        return;
     }
 
-    /* ── Business hours ── */
+    var elapsed   = (Date.now() - new Date(meta.last_check).getTime()) / 1000;
+    var remainSec = Math.max(0, meta.ping_interval - elapsed);
+    var rt = remainSec >= 86400 ? Math.round(remainSec / 86400) + 'd'
+           : remainSec >= 3600  ? Math.round(remainSec / 3600)  + 'h'
+           : Math.round(remainSec / 60) + ' min';
+    ci.textContent = 'Last check: ' + ago + ' · Next in: ~' + rt + ' · Interval: ' + intervalLabel(meta.ping_interval);
+}
+
+function _renderServices(services) {
+    document.getElementById('services-grid').innerHTML = services.length === 0
+        ? '<div class="loading">No services configured. Add one below.</div>'
+        : services.map(_serviceCard).join('');
+}
+
+function _serviceCard(svc) {
+    var isEnabled = svc.enabled !== false;
+    var isSelf    = svc.url.indexOf(window.location.origin) === 0;
+
+    var statusCls = isEnabled ? _SVC_CLS[svc.status] : 'dis';
+    var cardCls   = 'svc' + (statusCls ? ' ' + statusCls : '');
+
+    var upPct    = svc.uptime_percent !== null ? svc.uptime_percent.toFixed(1) : '—';
+    var upWidth  = svc.uptime_percent !== null ? svc.uptime_percent.toFixed(1) : 0;
+    var msText   = rtText(svc.response_time_ms);
+
+    var nameHtml = svc.frontend_url
+        ? '<a href="' + escapeHtml(svc.frontend_url) + '" target="_blank" rel="noopener noreferrer">'
+          + escapeHtml(svc.name) + '</a>'
+        : escapeHtml(svc.name);
+
+    var toggleHtml = isSelf ? '' :
+        '<button id="toggle-btn-' + svc.id + '"'
+        + ' class="switch' + (isEnabled ? '' : ' off') + '"'
+        + ' type="button"'
+        + ' onclick="toggleServiceEnabled(\'' + svc.id + '\')"'
+        + ' title="' + (isEnabled ? 'Active — click to disable' : 'Disabled — click to enable') + '">'
+        + '</button>';
+
+    var checkHtml = isEnabled
+        ? '<button id="check-btn-' + svc.id + '" class="icon-btn" type="button"'
+          + ' onclick="checkService(\'' + svc.id + '\')" title="Check now">'
+          + _ICO_SPIN + '</button>'
+        : '<button class="icon-btn" type="button" disabled title="Enable service before checking">'
+          + _ICO_SPIN + '</button>';
+
+    return '<article class="' + cardCls + '">'
+        + '<div class="svc-left">'
+        +   '<span class="svc-dot"></span>'
+        +   '<div class="svc-info">'
+        +     '<span class="svc-name">' + nameHtml + '</span>'
+        +     '<a class="svc-url" href="' + escapeHtml(svc.url) + '" target="_blank" rel="noopener noreferrer">'
+        +       escapeHtml(svc.url)
+        +     '</a>'
+        +   '</div>'
+        + '</div>'
+        + '<div class="svc-right">'
+        +   '<div class="svc-metrics">'
+        +     '<div class="svc-ms">' + msText + '</div>'
+        +     '<div class="svc-uptime">Uptime ' + upPct + '%</div>'
+        +     '<div class="svc-bar"><i style="width:' + upWidth + '%"></i></div>'
+        +   '</div>'
+        +   toggleHtml
+        +   checkHtml
+        +   '<button class="icon-btn danger" type="button"'
+        +   ' onclick="deleteService(\'' + svc.id + '\')" title="Remove">'
+        +   _ICO_REMOVE + '</button>'
+        + '</div>'
+        + '</article>';
+}
+
+function _renderBusinessHours(meta) {
+    var bhStart = meta.business_hours_start;
+    var bhEnd   = meta.business_hours_end;
+
     if (!_bhUserEditing) {
-        document.getElementById('bh-start').textContent = meta.business_hours_start;
-        document.getElementById('bh-end').textContent   = meta.business_hours_end;
+        document.getElementById('bh-start').textContent = bhStart;
+        document.getElementById('bh-end').textContent   = bhEnd;
     }
 
-    var bhEnabled  = meta.business_hours_enabled;
-    var bhBadge    = document.getElementById('bh-badge');
-    var bhToggle   = document.getElementById('bh-toggle-btn');
-    var bhStart    = meta.business_hours_start;
-    var bhEnd      = meta.business_hours_end;
-    var bhTimeLabel = bhStart + ':00–' + bhEnd + ':00'
-                    + (bhStart >= bhEnd ? ' (+1d)' : '');
+    var bhBadge  = document.getElementById('bh-badge');
+    var bhToggle = document.getElementById('bh-toggle-btn');
 
-    if (bhEnabled) {
+    if (meta.business_hours_enabled) {
         bhBadge.className   = 'bh-badge on';
-        bhBadge.textContent = 'ON · ' + bhTimeLabel;
+        bhBadge.textContent = 'ON · ' + bhStart + ':00–' + bhEnd + ':00'
+                            + (bhStart >= bhEnd ? ' (+1d)' : '');
         bhToggle.className  = 'switch sm';
     } else {
         bhBadge.className   = 'bh-badge off';

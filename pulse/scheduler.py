@@ -1,5 +1,5 @@
 """
-Background scheduler lifecycle and graceful shutdown.
+Background scheduler lifecycle.
 
 On Oracle Cloud the scheduler is the primary ping mechanism.
 auto_ping_enabled defaults to False — enable via dashboard.
@@ -8,85 +8,46 @@ auto_ping_enabled defaults to False — enable via dashboard.
 from __future__ import annotations
 
 import atexit
-import json
 import logging
-import signal
 
 from apscheduler.schedulers.background import BackgroundScheduler
 
 from pulse import state
+from pulse.checker import business_hours_check, scheduled_check
 from pulse.config import (
+    ADMIN_TOKEN,
     DISABLE_SCHEDULER,
     MAX_SERVICES,
     PORT,
     REQUEST_TIMEOUT,
-    SERVICES_JSON,
     VERSION,
 )
-from pulse.models import create_service
+from pulse.persistence import load_services_from_env, load_state
 
 logger = logging.getLogger("shellty-pulse")
 
-scheduler: BackgroundScheduler | None = None
+_HEALTH_CHECK_JOB = "health_check_job"
+_BUSINESS_HOURS_INTERVAL = 720
+
+_scheduler = BackgroundScheduler(daemon=True)
 
 
-# ── Graceful shutdown ────────────────────────────────────────────────────────
+def is_scheduler_running() -> bool:
+    return _scheduler.running
 
 
-def graceful_shutdown(signum=None, frame=None) -> None:
-    logger.info("Shutting down gracefully...")
-    if scheduler and scheduler.running:
-        scheduler.shutdown(wait=False)
+def reschedule_health_check(seconds: int) -> None:
+    """Apply a new auto-ping interval to the running scheduler."""
+    if _scheduler.running:
+        _scheduler.reschedule_job(
+            _HEALTH_CHECK_JOB, trigger="interval", seconds=seconds
+        )
+
+
+def graceful_shutdown() -> None:
+    if _scheduler.running:
+        _scheduler.shutdown(wait=False)
         logger.info("Scheduler stopped.")
-    logger.info("Shutdown complete.")
-
-
-atexit.register(graceful_shutdown)
-
-try:
-    signal.signal(signal.SIGTERM, graceful_shutdown)
-    signal.signal(signal.SIGINT, graceful_shutdown)
-except (ValueError, OSError):
-    pass
-
-
-# ── Environment pre-loading ──────────────────────────────────────────────────
-
-
-def load_services_from_env() -> None:
-    """Parse the SERVICES environment variable and seed the service list.
-
-    Seeded services start disabled so a fresh build/restart never pings
-    anything until someone opts a service back in via the dashboard.
-    """
-    try:
-        parsed = json.loads(SERVICES_JSON)
-    except json.JSONDecodeError as exc:
-        logger.error("Failed to parse SERVICES env var: %s", exc)
-        return
-
-    if not isinstance(parsed, list):
-        logger.error("SERVICES env var is not a JSON array — ignoring.")
-        return
-
-    for item in parsed:
-        if isinstance(item, dict) and "name" in item and "url" in item:
-            svc = create_service(
-                name=item["name"],
-                url=item["url"],
-                frontend_url=item.get("frontend_url"),
-            )
-            svc["enabled"] = False
-            svc["status"] = "disabled"
-            with state.services_lock:
-                state.services.append(svc)
-            logger.info("  Preloaded: %s → %s", item["name"], item["url"])
-        else:
-            logger.warning("  Skipping invalid entry: %s", item)
-
-    with state.services_lock:
-        count = len(state.services)
-    logger.info("Loaded %d services from environment.", count)
 
 
 # ── Public entry point ───────────────────────────────────────────────────────
@@ -94,8 +55,6 @@ def load_services_from_env() -> None:
 
 def start_background_services() -> None:
     """Seed services from env, restore persisted state, and start APScheduler."""
-    global scheduler
-
     logger.info("=" * 50)
     logger.info("  Starting Shellty Pulse — Service Health Monitor")
     logger.info("  Version: %s", VERSION)
@@ -106,10 +65,7 @@ def start_background_services() -> None:
     logger.info("  MAX_SERVICES:    %d", MAX_SERVICES)
 
     load_services_from_env()
-
-    from pulse.persistence import load_state
-
-    load_state(state)
+    load_state()
 
     logger.info(
         "  PING_INTERVAL:   %d seconds (%d min)",
@@ -127,34 +83,36 @@ def start_background_services() -> None:
         state.business_hours_end,
     )
 
+    if not ADMIN_TOKEN:
+        logger.warning("ADMIN_TOKEN is not set — changes via the API are disabled.")
+
     if DISABLE_SCHEDULER:
         logger.info("DISABLE_SCHEDULER=true — scheduler will not start.")
         return
 
-    from pulse.checker import business_hours_check, scheduled_check
-
-    scheduler = BackgroundScheduler(daemon=True)
-    scheduler.add_job(
+    _scheduler.add_job(
         func=scheduled_check,
         trigger="interval",
         seconds=state.ping_interval,
-        id="health_check_job",
+        id=_HEALTH_CHECK_JOB,
         name="Auto-Ping Health Check",
         replace_existing=True,
     )
-    scheduler.add_job(
+    _scheduler.add_job(
         func=business_hours_check,
         trigger="interval",
-        seconds=720,
+        seconds=_BUSINESS_HOURS_INTERVAL,
         id="business_hours_job",
         name="Business Hours Keepalive",
         replace_existing=True,
     )
-    scheduler.start()
+    _scheduler.start()
+    atexit.register(graceful_shutdown)
     logger.info(
-        "Scheduler started — auto_ping %s (%ds), BH keepalive %s (720s).",
+        "Scheduler started — auto_ping %s (%ds), BH keepalive %s (%ds).",
         "enabled" if state.auto_ping_enabled else "disabled",
         state.ping_interval,
         "enabled" if state.business_hours_enabled else "disabled",
+        _BUSINESS_HOURS_INTERVAL,
     )
     logger.info("=" * 50)

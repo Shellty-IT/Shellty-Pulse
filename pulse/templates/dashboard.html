@@ -65,13 +65,9 @@
         </button>
         <span class="label">Interval:</span>
         <div class="pills">
-            <button class="pill" data-interval="600"    type="button" onclick="setPingInterval(600)">10 min</button>
-            <button class="pill" data-interval="720"    type="button" onclick="setPingInterval(720)">12 min</button>
-            <button class="pill" data-interval="900"    type="button" onclick="setPingInterval(900)">15 min</button>
-            <button class="pill" data-interval="1800"   type="button" onclick="setPingInterval(1800)">30 min</button>
-            <button class="pill" data-interval="3600"   type="button" onclick="setPingInterval(3600)">1 hour</button>
-            <button class="pill" data-interval="86400"  type="button" onclick="setPingInterval(86400)">24h</button>
-            <button class="pill" data-interval="172800" type="button" onclick="setPingInterval(172800)">48h</button>
+            {% for seconds, label in intervals.items() %}
+            <button class="pill" data-interval="{{ seconds }}" type="button" onclick="setPingInterval({{ seconds }})">{{ label | replace(" hours", "h") }}</button>
+            {% endfor %}
         </div>
     </div>
     <div id="check-info" class="last-check">Loading…</div>
@@ -131,6 +127,19 @@
     </footer>
 
 </div>
+
+<dialog id="token-dialog" class="token-dialog panel" aria-labelledby="token-title">
+    <form method="dialog">
+        <h2 id="token-title" class="panel-title">Administrator token</h2>
+        <p id="token-message" class="token-message" role="alert"></p>
+        <input id="admin-token" class="input mono" type="password" aria-labelledby="token-title"
+               autocomplete="current-password" pattern="[!-~]+" title="Token without spaces" required autofocus/>
+        <div class="token-actions">
+            <button class="btn-primary" type="submit" value="ok">Continue</button>
+            <button class="btn-ghost" type="submit" value="cancel" formnovalidate>Cancel</button>
+        </div>
+    </form>
+</dialog>
 
 {% include 'includes/scripts.js.html' %}
 </body>
